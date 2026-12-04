@@ -38,6 +38,18 @@ cd ~/Projects/rag
 #    的 mcpServers（不要覆盖已有的 gitee 配置），重启 agent
 ```
 
+## Web 测试台
+
+不挂 agent 时，用浏览器直接调参验证检索效果：
+
+```bash
+.venv/bin/python scripts/web_ui.py            # 默认 http://127.0.0.1:8765/
+```
+
+页面可切换文档集（含 `kbtree`）、检索/问答模式、top_k 与相似度阈值，展示分数、
+路径、原文片段与耗时。服务只监听本机，无新增依赖；问答模式依赖本地 Ollama 生成模型，
+未就绪时自动降级为「只返回检索片段」。
+
 ## 暴露给 agent 的工具
 
 | 工具 | 作用 |
