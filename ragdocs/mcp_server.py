@@ -46,6 +46,8 @@ def _hit_dict(h) -> dict[str, Any]:
         "topic": h.topic,
         "score": round(h.score, 4) if h.score is not None else None,
         "text": h.text,
+        "sources": list(h.sources),
+        "raw_scores": {k: round(v, 4) for k, v in h.raw_scores.items()},
     }
 
 
@@ -92,19 +94,24 @@ def create_server() -> MCPServer:
     @server.tool()
     def search_docs(query: str, top_k: int = 5, threshold: float = 0.0,
                     collection: str = "default") -> dict:
-        """在指定文档集里做语义检索，返回最相关原文片段及文件路径。
+        """在指定文档集里做混合检索，返回最相关原文片段及文件路径。
 
-        适合查找概念定义、笔记原文、某领域资料。只检索、不调用 LLM，
-        速度快且不消耗生成额度。query 支持中文。
+        语义向量与关键词 BM25 各召回一批，用 RRF 融合；只检索、不调用 LLM。
+        每条结果带 sources（命中路）与 raw_scores（各路原始分）；
+        degraded=true 表示语义侧失败，本次只有关键词结果。
 
         Args:
             query: 检索问题或关键词
             top_k: 返回片段数，默认 5
-            threshold: 最低相似度 0~1，0 表示不过滤
+            threshold: 语义侧最低相似度 0~1，融合前过滤，0 表示不过滤
             collection: 文档集名，默认 default；不知道有哪些时先调 list_collections
         """
-        hits = rag_for(collection).search(query, top_k=top_k, threshold=threshold)
-        return {"count": len(hits), "hits": [_hit_dict(h) for h in hits]}
+        found = rag_for(collection).search_detailed(query, top_k=top_k, threshold=threshold)
+        return {
+            "count": len(found.hits),
+            "hits": [_hit_dict(h) for h in found.hits],
+            "degraded": found.degraded,
+        }
 
     @server.tool()
     def ask_docs(question: str, top_k: int = 5, collection: str = "default") -> dict:
@@ -118,14 +125,16 @@ def create_server() -> MCPServer:
             top_k: 返回片段数，默认 5
             collection: 文档集名，默认 default
         """
-        answer, hits = rag_for(collection).ask(question, top_k=top_k)
+        answer, hits, degraded = rag_for(collection).ask_detailed(question, top_k=top_k)
         return {
             "answer": answer,
             "sources": [
                 {"path": h.path, "title": h.title,
-                 "score": round(h.score, 4) if h.score is not None else None}
+                 "score": round(h.score, 4) if h.score is not None else None,
+                 "sources": list(h.sources)}
                 for h in hits
             ],
+            "degraded": degraded,
         }
 
     @server.tool()

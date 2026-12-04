@@ -3,6 +3,7 @@
 把 `~/Documents` 的个人知识库做成 RAG 服务，并通过 MCP 暴露给 agent 调用。本项目是 agent 生态的检索引擎成员，生态定位见 agent 仓库的 `docs/path/ecosystem.md`。
 
 - 框架：llamaIndex 0.14（`SimpleVectorStore` 本地持久化）
+- 检索：默认混合（语义向量 + 内存 BM25），RRF 融合；关键词侧不落盘
 - embedding：默认 **远程 embedding 服务**（OpenAI 兼容 /embeddings 协议，如讯飞 MaaS
   `Qwen3-Embedding-8B`，768 维）；llama.cpp（GGUF）/ Ollama / sentence-transformers 为
   可选后端（`config/settings.yaml` 切换）。本机无可用 GPU 时选远程最省事。
@@ -55,7 +56,7 @@ cd ~/Projects/rag
 | 工具 | 作用 |
 |---|---|
 | `list_collections` | 列出可用文档集及各集的文档根、索引位置与说明 |
-| `search_docs` | 语义检索，返回原文片段 + 文件路径 + 分数（不调 LLM） |
+| `search_docs` | 混合检索（语义向量 + 内存 BM25），返回原文片段 + 路径 + RRF 分数（不调 LLM） |
 | `ask_docs` | 检索 + 本地 LLM 生成答案，附引用来源 |
 | `reindex_docs` | 增量重建索引（改完笔记后让 agent 自己刷新） |
 | `rag_stats` | 索引规模 / 模型 / 主题分布 / 隐私开关状态 |
@@ -88,7 +89,7 @@ embedding 模型仍需删对应 `data/` 全量重建。命令行脚本暂只操�
 ## 与库内已有 `docindex` 的关系
 
 `~/Documents/0.0-how-docs/tools/docindex/` 已有一个基于 SQLite FTS5 的
-**词法检索 + MCP** 工具。本项目做的是**语义检索**，两者互补、可同时挂在
+**词法检索 + MCP** 工具。本项目做的是**向量检索并叠加内存 BM25 混合召回**，两者互补、可同时挂在
 agent 上（server 名不同）。详见 [docs/00 第五节](docs/00-总览与学习路径.md)。
 
 ## 已知限制

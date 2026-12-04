@@ -26,7 +26,7 @@ llamaIndex 组件映射（这是学习资料里会反复对照的表）：
 from __future__ import annotations
 
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,10 @@ from ..config import Settings
 from ..loader.discovery import discover
 from ..loader.delta import commit_manifest, compute_delta, load_manifest, plan_apply
 from ..loader.parser import Chunk, build_meta, parse_file
+from ..retrieval.base import Candidate
+from ..retrieval.keyword import KeywordRetriever
+from ..retrieval.rrf import rrf_fuse
+from ..retrieval.semantic import SemanticRetriever
 
 
 @dataclass(frozen=True)
@@ -59,6 +63,14 @@ class Hit:
     topic: str
     score: float | None
     text: str            # 原文片段（不含注入的头部），用于展示
+    sources: tuple[str, ...] = ()
+    raw_scores: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SearchResult:
+    hits: list[Hit]
+    degraded: bool = False
 
 
 def _build_service_context(cfg: Settings):
@@ -421,6 +433,7 @@ class RagIndex:
     def __init__(self, cfg: Settings):
         self.cfg = cfg
         self._index = None
+        self._keyword_retriever: KeywordRetriever | None = None
 
     # ---------- 构建 ----------
 
@@ -496,6 +509,7 @@ class RagIndex:
         self._persist()
         if write_manifest:
             commit_manifest(self.cfg, stamps, chunk_counts)
+        self._keyword_retriever = None
 
         total_chunks = sum(
             int(rec.get("chunks", 0))
@@ -608,6 +622,7 @@ class RagIndex:
             vector_store=SimpleVectorStore.from_persist_dir(str(self.cfg.index_dir)),
         )
         self._index = load_index_from_storage(ctx)
+        self._keyword_retriever = None
         return self
 
     def _ensure(self):
@@ -617,32 +632,53 @@ class RagIndex:
 
     # ---------- 检索 ----------
 
-    def search(self, query: str, top_k: int | None = None,
-               threshold: float | None = None) -> list[Hit]:
-        """纯向量检索，不调用 LLM。适合 agent 自己决定怎么用片段。"""
+    def _keyword(self) -> KeywordRetriever:
+        if self._keyword_retriever is None:
+            nodes = list(self._ensure().docstore.docs.values())
+            self._keyword_retriever = KeywordRetriever(nodes)
+        return self._keyword_retriever
+
+    def search_detailed(self, query: str, top_k: int | None = None,
+                        threshold: float | None = None) -> SearchResult:
+        """混合检索：语义向量 + 内存 BM25 各召回 20 条，RRF 融合。
+
+        threshold 在融合前作用于语义原始分；语义侧失败时退化为关键词单路，
+        用 degraded 标记，避免云端抖动让整个检索不可用。
+        """
         k = top_k or self.cfg.query.top_k
         th = self.cfg.query.similarity_threshold if threshold is None else threshold
         index = self._ensure()
-        retriever = index.as_retriever(similarity_top_k=k)
-        nodes = retriever.retrieve(query)
-        hits = []
-        for n in nodes:
-            score = getattr(n, "score", None)
-            if score is not None and th > 0 and score < th:
+
+        runs: list[list[Candidate]] = []
+        degraded = False
+        try:
+            runs.append(SemanticRetriever(index, threshold=th).retrieve(query, 20))
+        except Exception as exc:
+            degraded = True
+            print(f"[ragdocs] 语义召回失败，降级为关键词：{exc}", file=sys.stderr)
+        runs.append(self._keyword().retrieve(query, 20))
+
+        docs = index.docstore.docs
+        hits: list[Hit] = []
+        for fused in rrf_fuse(runs, k=60)[:k]:
+            node = docs.get(fused.chunk_id)
+            if node is None:
                 continue
-            hits.append(_node_to_hit(n.node, float(score) if score is not None else None))
-        return hits
+            hit = _node_to_hit(node, fused.score)
+            hits.append(replace(hit, sources=fused.sources, raw_scores=fused.raw_scores))
+        return SearchResult(hits=hits, degraded=degraded)
 
-    def ask(self, question: str, top_k: int | None = None) -> tuple[str, list[Hit]]:
-        """检索 + LLM 生成。返回 (回答, 引用片段列表)，便于溯源。
+    def search(self, query: str, top_k: int | None = None,
+               threshold: float | None = None) -> list[Hit]:
+        """只取命中列表，兼容原有调用方。"""
+        return self.search_detailed(query, top_k=top_k, threshold=threshold).hits
 
-        LLM 是软依赖：若生成模型未就绪（没 pull / Ollama 无该模型），
-        不崩溃，返回可读提示，并附上已检索到的片段，让 agent 能退化成
-        「只取片段自己组织」。
-        """
-        hits = self.search(question, top_k=top_k)
+    def ask_detailed(self, question: str, top_k: int | None = None) -> tuple[str, list[Hit], bool]:
+        """检索 + LLM 生成，返回 (回答, 引用片段, 是否降级)。"""
+        found = self.search_detailed(question, top_k=top_k)
+        hits = found.hits
         if not hits:
-            return "知识库中未找到相关内容。", []
+            return "知识库中未找到相关内容。", [], found.degraded
 
         context = "\n\n".join(
             f"--- 来源: {h.path} (score={h.score:.3f}) ---\n{h.text}" if h.score is not None
@@ -657,6 +693,7 @@ class RagIndex:
                 f"「{self.cfg.ollama.llm_model}」未就绪（可能未 `ollama pull`）。"
                 f"请改用 search_docs 获取原文片段，或先拉取生成模型。",
                 hits,
+                found.degraded,
             )
 
         prompt = (
@@ -666,7 +703,12 @@ class RagIndex:
             f"=== 回答 ==="
         )
         resp = llm.complete(prompt)
-        return str(resp).strip(), hits
+        return str(resp).strip(), hits, found.degraded
+
+    def ask(self, question: str, top_k: int | None = None) -> tuple[str, list[Hit]]:
+        """兼容原有 (回答, 引用片段) 返回值。"""
+        answer, hits, _ = self.ask_detailed(question, top_k=top_k)
+        return answer, hits
 
     def _build_llm(self):
         """构造生成模型；若模型在 Ollama 不可用，返回 None（软依赖）。

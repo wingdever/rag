@@ -68,6 +68,8 @@ button:disabled { opacity:.55; cursor:wait; }
 .status { color:var(--muted); font-size:12px; }
 .err { color:#b42318; background:#fef3f2; border:1px solid #fecdca; border-radius:6px;
        padding:8px 10px; margin-top:12px; display:none; }
+.warn { color:#7a4b00; background:#fff7e6; border:1px solid #ffd591; border-radius:6px;
+        padding:8px 10px; margin-top:12px; display:none; }
 .answer { background:#f0f6ff; border:1px solid #c7dcff; border-radius:8px;
           padding:14px; margin-top:18px; white-space:pre-wrap; display:none; }
 .hit { background:var(--card); border:1px solid var(--line); border-radius:8px;
@@ -75,6 +77,7 @@ button:disabled { opacity:.55; cursor:wait; }
 .hit .head { display:flex; gap:8px; align-items:center; margin-bottom:8px; flex-wrap:wrap; }
 .rank { color:var(--muted); font-variant-numeric:tabular-nums; }
 .score { font-size:12px; color:#1d6a3a; background:#e7f6ec; border-radius:10px; padding:1px 8px; }
+.src { font-size:12px; color:#1d4ed8; background:#e8f0ff; border-radius:10px; padding:1px 8px; }
 .path { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px; word-break:break-all; }
 .meta { color:var(--muted); font-size:12px; margin-left:auto; white-space:nowrap; }
 pre { margin:0; white-space:pre-wrap; word-break:break-word;
@@ -90,7 +93,7 @@ pre { margin:0; white-space:pre-wrap; word-break:break-word;
     <div class="row">
       <div class="field grow"><label for="collection">文档集</label><select id="collection"></select></div>
       <div class="field"><label for="mode">模式</label><select id="mode">
-        <option value="search">语义检索（快）</option>
+        <option value="search">混合检索（快）</option>
         <option value="ask">检索 + 生成（需 Ollama）</option>
       </select></div>
       <div class="field"><label for="topk">top_k</label><input id="topk" type="number" min="1" max="50" value="5"></div>
@@ -99,6 +102,7 @@ pre { margin:0; white-space:pre-wrap; word-break:break-word;
     <textarea id="query" placeholder="输入查询词，例如：kb-tree 节点的 front matter 规范"></textarea>
     <div class="bar"><button id="go">检索</button><span class="status" id="status">Ctrl+Enter 也可提交</span></div>
     <div class="err" id="err"></div>
+    <div class="warn" id="degraded">语义侧失败，本次结果为关键词单路（degraded）。</div>
   </div>
   <div class="answer" id="answer"></div>
   <div id="results"></div>
@@ -147,6 +151,7 @@ async function run() {
   $('go').disabled = true;
   $('status').textContent = '检索中…';
   $('err').style.display = 'none';
+  $('degraded').style.display = 'none';
   $('answer').style.display = 'none';
   $('results').replaceChildren();
   const t0 = performance.now();
@@ -158,6 +163,7 @@ async function run() {
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || '请求失败');
     const ms = Math.round(performance.now() - t0);
+    if (d.degraded) $('degraded').style.display = 'block';
     if (d.answer) { $('answer').textContent = d.answer; $('answer').style.display = 'block'; }
     const hits = d.hits || [];
     $('status').textContent = hits.length + ' 条结果 · ' + ms + ' ms';
@@ -172,10 +178,12 @@ async function run() {
       const rank = document.createElement('span'); rank.className = 'rank'; rank.textContent = '#' + (i + 1);
       const score = document.createElement('span'); score.className = 'score';
       score.textContent = 'score ' + (h.score == null ? '-' : h.score.toFixed(4));
+      const src = document.createElement('span'); src.className = 'src';
+      src.textContent = 'via ' + ((h.sources || []).join('+') || '-');
       const path = document.createElement('span'); path.className = 'path'; path.textContent = h.path;
       const meta = document.createElement('span'); meta.className = 'meta';
       meta.textContent = [h.topic, h.title].filter(Boolean).join(' / ');
-      head.append(rank, score, path, meta);
+      head.append(rank, score, src, path, meta);
       const pre = document.createElement('pre'); pre.textContent = h.text;
       card.append(head, pre);
       $('results').appendChild(card);
@@ -274,13 +282,16 @@ class Handler(BaseHTTPRequestHandler):
             with _QUERY_LOCK:
                 idx = get_index(str(data.get("collection") or "default"))
                 if mode == "ask":
-                    answer, hits = idx.ask(query, top_k=top_k)
+                    answer, hits, degraded = idx.ask_detailed(query, top_k=top_k)
                 else:
-                    answer, hits = None, idx.search(query, top_k=top_k, threshold=threshold)
+                    answer = None
+                    found = idx.search_detailed(query, top_k=top_k, threshold=threshold)
+                    hits, degraded = found.hits, found.degraded
             self._json({
                 "collection": str(data.get("collection") or "default"),
                 "answer": answer,
                 "hits": [h.__dict__ for h in hits],
+                "degraded": degraded,
                 "elapsed_ms": int((time.monotonic() - t0) * 1000),
             })
         except (ValueError, TypeError, KeyError, json.JSONDecodeError) as e:
