@@ -97,7 +97,8 @@ pre { margin:0; white-space:pre-wrap; word-break:break-word;
         <option value="ask">检索 + 生成（需 Ollama）</option>
       </select></div>
       <div class="field"><label for="topk">top_k</label><input id="topk" type="number" min="1" max="50" value="5"></div>
-      <div class="field"><label for="threshold">阈值</label><input id="threshold" type="number" min="0" max="1" step="0.05" value="0"></div>
+      <div class="field"><label for="floor" title="融合前：语义候选余弦下限 0~1，会削语义候选并改变双路权重结构">语义下限</label><input id="floor" type="number" min="0" max="1" step="0.05" value="0"></div>
+      <div class="field"><label for="minscore" title="融合后：融合分下限，只减少返回条数、不改排序（两路命中第1名约0.033）">融合下限</label><input id="minscore" type="number" min="0" step="0.002" value="0"></div>
     </div>
     <textarea id="query" placeholder="输入查询词，例如：kb-tree 节点的 front matter 规范"></textarea>
     <div class="bar"><button id="go">检索</button><span class="status" id="status">Ctrl+Enter 也可提交</span></div>
@@ -146,7 +147,9 @@ async function run() {
   if (!q) { showError('请输入查询词'); return; }
   const payload = {
     query: q, collection: $('collection').value, mode: $('mode').value,
-    top_k: Number($('topk').value) || 5, threshold: Number($('threshold').value) || 0
+    top_k: Number($('topk').value) || 5,
+    semantic_floor: Number($('floor').value) || 0,
+    min_score: Number($('minscore').value) || 0
   };
   $('go').disabled = true;
   $('status').textContent = '检索中…';
@@ -166,7 +169,12 @@ async function run() {
     if (d.degraded) $('degraded').style.display = 'block';
     if (d.answer) { $('answer').textContent = d.answer; $('answer').style.display = 'block'; }
     const hits = d.hits || [];
-    $('status').textContent = hits.length + ' 条结果 · ' + ms + ' ms';
+    const rc = d.route_counts || {};
+    const drop = d.dropped_by_min_score ? ' · 融合下限丢弃 ' + d.dropped_by_min_score : '';
+    const cacheTag = {hit: ' · query向量缓存命中', miss: ' · query向量已重新计算',
+                      error: ' · 语义向量获取失败', disabled: ''}[d.embedding_cache] || '';
+    $('status').textContent = hits.length + ' 条结果 · ' + ms + ' ms'
+      + ' · 参与融合 语义' + (rc.semantic || 0) + '/词法' + (rc.keyword || 0) + drop + cacheTag;
     if (!hits.length) {
       const div = document.createElement('div');
       div.className = 'empty'; div.textContent = '没有命中，试试换词或调大 top_k';
@@ -179,7 +187,10 @@ async function run() {
       const score = document.createElement('span'); score.className = 'score';
       score.textContent = 'score ' + (h.score == null ? '-' : h.score.toFixed(4));
       const src = document.createElement('span'); src.className = 'src';
-      src.textContent = 'via ' + ((h.sources || []).join('+') || '-');
+      const ranks = h.raw_ranks || {};
+      src.textContent = 'via ' + ((h.sources || [])
+        .map(s => ranks[s] != null ? s + '#' + ranks[s] : s).join('+') || '-');
+      src.title = '各路原始分: ' + JSON.stringify(h.raw_scores || {});
       const path = document.createElement('span'); path.className = 'path'; path.textContent = h.path;
       const meta = document.createElement('span'); meta.className = 'meta';
       meta.textContent = [h.topic, h.title].filter(Boolean).join(' / ');
@@ -274,24 +285,38 @@ class Handler(BaseHTTPRequestHandler):
             top_k = int(data.get("top_k") or 5)
             if not 1 <= top_k <= 50:
                 raise ValueError("top_k 需在 1~50 之间")
-            threshold = float(data.get("threshold") or 0)
-            if not 0 <= threshold <= 1:
-                raise ValueError("threshold 需在 0~1 之间")
+            semantic_floor = float(data.get("semantic_floor") or 0)
+            if not 0 <= semantic_floor <= 1:
+                raise ValueError("语义下限需在 0~1 之间")
+            min_score = float(data.get("min_score") or 0)
+            if min_score < 0:
+                raise ValueError("融合下限需 >= 0")
 
             t0 = time.monotonic()
+            dropped = 0
+            route_counts = {}
+            embed_cache = ""
             with _QUERY_LOCK:
                 idx = get_index(str(data.get("collection") or "default"))
                 if mode == "ask":
                     answer, hits, degraded = idx.ask_detailed(query, top_k=top_k)
                 else:
                     answer = None
-                    found = idx.search_detailed(query, top_k=top_k, threshold=threshold)
+                    found = idx.search_detailed(
+                        query, top_k=top_k,
+                        semantic_floor=semantic_floor, min_score=min_score,
+                    )
                     hits, degraded = found.hits, found.degraded
+                    dropped, route_counts = found.dropped, found.route_counts
+                    embed_cache = found.embed_cache
             self._json({
                 "collection": str(data.get("collection") or "default"),
                 "answer": answer,
                 "hits": [h.__dict__ for h in hits],
                 "degraded": degraded,
+                "dropped_by_min_score": dropped,
+                "route_counts": route_counts,
+                "embedding_cache": embed_cache,
                 "elapsed_ms": int((time.monotonic() - t0) * 1000),
             })
         except (ValueError, TypeError, KeyError, json.JSONDecodeError) as e:

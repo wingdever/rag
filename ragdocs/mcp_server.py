@@ -48,6 +48,8 @@ def _hit_dict(h) -> dict[str, Any]:
         "text": h.text,
         "sources": list(h.sources),
         "raw_scores": {k: round(v, 4) for k, v in h.raw_scores.items()},
+        # 各路名次（1 起）：判断这条是语义还是词法捞上来的，以及各自排名。
+        "raw_ranks": {k: int(v) for k, v in h.raw_ranks.items()},
     }
 
 
@@ -92,25 +94,43 @@ def create_server() -> MCPServer:
         }
 
     @server.tool()
-    def search_docs(query: str, top_k: int = 5, threshold: float = 0.0,
-                    collection: str = "default") -> dict:
+    def search_docs(query: str, top_k: int = 5, threshold: float | None = None,
+                    collection: str = "default",
+                    rrf_weights: dict[str, float] | None = None,
+                    semantic_floor: float | None = None,
+                    min_score: float | None = None) -> dict:
         """在指定文档集里做混合检索，返回最相关原文片段及文件路径。
 
-        语义向量与关键词 BM25 各召回一批，用 RRF 融合；只检索、不调用 LLM。
-        每条结果带 sources（命中路）与 raw_scores（各路原始分）；
-        degraded=true 表示语义侧失败，本次只有关键词结果。
+        语义向量与关键词 BM25 各召回一批，用加权 RRF 融合；只检索、不调用 LLM。
+        每条结果带 sources（命中路）、raw_scores（各路原始分）与 raw_ranks（各路名次）；
+        degraded=true 表示语义侧异常失败，本次只有关键词结果。
+
+        两个下限别混用：
+        - semantic_floor（0~1）：融合前，语义候选的余弦下限，会改变双路权重结构；
+          超过召回最高分时语义路为 0，此时 route_counts.semantic=0 可直接看出；
+        - min_score（0~0.03 量级）：融合后，最终融合分下限，只减少返回条数。
+        route_counts 给出两路实际参与融合的条数，dropped 是被 min_score 砍掉的条数。
 
         Args:
             query: 检索问题或关键词
             top_k: 返回片段数，默认 5
-            threshold: 语义侧最低相似度 0~1，融合前过滤，0 表示不过滤
+            threshold: 已弃用，等价于 semantic_floor，仅兼容旧调用
             collection: 文档集名，默认 default；不知道有哪些时先调 list_collections
+            rrf_weights: 可选覆盖配置的融合权重，如 {"semantic":1.0,"keyword":0.3}
+            semantic_floor: 融合前语义余弦下限 0~1，缺省用配置
+            min_score: 融合后融合分下限，缺省用配置（默认 0 = 不过滤）
         """
-        found = rag_for(collection).search_detailed(query, top_k=top_k, threshold=threshold)
+        found = rag_for(collection).search_detailed(
+            query, top_k=top_k, threshold=threshold, weights=rrf_weights,
+            semantic_floor=semantic_floor, min_score=min_score,
+        )
         return {
             "count": len(found.hits),
             "hits": [_hit_dict(h) for h in found.hits],
             "degraded": found.degraded,
+            "dropped_by_min_score": found.dropped,
+            "route_counts": found.route_counts,
+            "embedding_cache": found.embed_cache,
         }
 
     @server.tool()

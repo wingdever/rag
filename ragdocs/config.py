@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -83,8 +84,73 @@ class IngestCfg:
 @dataclass(frozen=True)
 class QueryCfg:
     top_k: int
-    similarity_threshold: float
+    # 融合前：语义路候选的余弦下限（0~1）。只影响「谁参与融合」，会改变双路权重结构。
+    semantic_floor: float
+    # 融合后：最终融合分的下限（0~0.03 量级）。只影响「返回几条」，不改相对顺序。
+    min_score: float
     system_prompt: str
+    # RRF 融合参数。加权缺省 1:1，与加权前的行为逐位一致；
+    # 用 tuple 而非 dict 是为了让 frozen Settings 仍可哈希。
+    rrf_k: int = 60
+    rrf_weights: tuple[tuple[str, float], ...] = ()
+    # query 向量 LRU 容量；0 关闭缓存（每次查询都重新出网）。
+    embed_cache_size: int = 256
+
+    @property
+    def similarity_threshold(self) -> float:
+        """兼容旧字段名（yaml 里曾叫 similarity_threshold）：等同 semantic_floor。"""
+        return self.semantic_floor
+
+
+_KNOWN_RRF_SOURCES = ("semantic", "keyword")
+
+
+def _check_non_negative(raw: Any, name: str) -> float:
+    """配置里的分数下限必须有限非负，避免负数被当成「关闭过滤」的隐式约定。"""
+    v = float(raw)
+    if not math.isfinite(v) or v < 0:
+        raise ValueError(f"{name} 必须是有限非负数，收到 {raw!r}")
+    return v
+
+
+def _check_count(raw: Any, name: str) -> int:
+    """条数类参数：非负整数，0 表示关闭该功能。"""
+    v = int(raw)
+    if v < 0:
+        raise ValueError(f"{name} 需为非负整数，收到 {raw!r}")
+    return v
+
+
+def _check_unit(raw: Any, name: str) -> float:
+    """余弦尺度参数必须落在 0~1。"""
+    v = _check_non_negative(raw, name)
+    if v > 1:
+        raise ValueError(f"{name} 是余弦相似度下限，须在 0~1，收到 {raw!r}")
+    return v
+
+
+def _parse_rrf_weights(raw: Any) -> tuple[tuple[str, float], ...]:
+    """把 settings.yaml 的 rrf.weights 解析成可哈希的元组，并尽早校验。
+
+    在配置加载期就拒绝未知路名与非法数值，避免「写了权重但拼错 key，
+    运行时静默回落到 1.0」这种最难查的失效。
+    """
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise ValueError(f"query.rrf.weights 必须是映射，收到 {type(raw).__name__}")
+    out: list[tuple[str, float]] = []
+    for name, val in raw.items():
+        key = str(name).strip().lower()
+        if key not in _KNOWN_RRF_SOURCES:
+            raise ValueError(
+                f"query.rrf.weights 含未知召回路 {name!r}，可选 {_KNOWN_RRF_SOURCES}"
+            )
+        w = float(val)
+        if not math.isfinite(w) or w < 0:
+            raise ValueError(f"query.rrf.weights[{name}] 必须是有限非负数，收到 {val!r}")
+        out.append((key, w))
+    return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -240,8 +306,18 @@ def load_settings(path: str | os.PathLike | None = None) -> Settings:
         ),
         query=QueryCfg(
             top_k=int(q.get("top_k", 5)),
-            similarity_threshold=float(q.get("similarity_threshold", 0.0)),
+            # 旧配置键 similarity_threshold 仍可用，语义等同 semantic_floor。
+            semantic_floor=_check_unit(
+                q.get("semantic_floor", q.get("similarity_threshold", 0.0)),
+                "query.semantic_floor",
+            ),
+            min_score=_check_non_negative(q.get("min_score", 0.0), "query.min_score"),
             system_prompt=str(q.get("system_prompt", "")).strip(),
+            rrf_k=int((q.get("rrf") or {}).get("k", 60)),
+            rrf_weights=_parse_rrf_weights((q.get("rrf") or {}).get("weights")),
+            embed_cache_size=_check_count(
+                q.get("embed_cache_size", 256), "query.embed_cache_size"
+            ),
         ),
         privacy=PrivacyCfg(
             exclude_enabled=bool(p.get("exclude_enabled", False)),

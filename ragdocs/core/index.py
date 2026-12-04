@@ -36,7 +36,8 @@ from ..loader.delta import commit_manifest, compute_delta, load_manifest, plan_a
 from ..loader.parser import Chunk, build_meta, parse_file
 from ..retrieval.base import Candidate
 from ..retrieval.keyword import KeywordRetriever
-from ..retrieval.rrf import rrf_fuse
+from ..retrieval.query_cache import query_cache
+from ..retrieval.rrf import apply_min_score, rrf_fuse
 from ..retrieval.semantic import SemanticRetriever
 
 
@@ -65,12 +66,37 @@ class Hit:
     text: str            # 原文片段（不含注入的头部），用于展示
     sources: tuple[str, ...] = ()
     raw_scores: dict[str, float] = field(default_factory=dict)
+    # 该 chunk 在各路召回里的名次（1 起）。用于诊断「这条是谁捞上来的」：
+    # 只出现 semantic 说明词法没命中，两路都有则看各自排第几。
+    raw_ranks: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class SearchResult:
     hits: list[Hit]
     degraded: bool = False
+    # 被 min_score（融合后下限）丢弃的条数：区分「召回本身就少」与「被输出闸门砍掉」。
+    dropped: int = 0
+    # 两路实际进入融合的候选条数：用于发现「阈值把某一路削空」这种静默结构变化。
+    route_counts: dict[str, int] = field(default_factory=dict)
+    # 本次 query 向量的来源：hit / miss / disabled / error。
+    # 调参时看到 hit，说明这次没有出网，延迟差异才能被正确归因。
+    embed_cache: str = ""
+
+
+def _embed_model_key(cfg: Settings) -> str:
+    """query 向量缓存的命名空间：backend + 模型 + 维度。
+
+    换模型后键随之改变，旧向量不会被错误复用——这是「同一坐标系」原则在缓存层的体现。
+    """
+    backend = cfg.embedding.backend
+    if backend == "remote":
+        return f"remote:{cfg.remote_embed.model}:{cfg.remote_embed.dims}"
+    if backend == "llamacpp":
+        return f"llamacpp:{Path(cfg.llamacpp_embed.model_path).name}"
+    if backend == "local":
+        return f"local:{cfg.embedding.local_model}"
+    return f"ollama:{cfg.ollama.embed_model}"
 
 
 def _build_service_context(cfg: Settings):
@@ -101,7 +127,7 @@ def _build_service_context(cfg: Settings):
                     model_name=f"llamacpp:{Path(cfg.llamacpp_embed.model_path).name}"
                 )
 
-            def _embed_one(self, text: str) -> list[float]:
+            def _compute(self, text: str) -> list[float]:
                 import numpy as np
 
                 model = _get_llamacpp_model(cfg)
@@ -110,6 +136,13 @@ def _build_service_context(cfg: Settings):
                 if norm > 0:
                     vec = vec / norm
                 return vec.tolist()
+
+            def _embed_one(self, text: str) -> list[float]:
+                # 检索侧唯一入口：先查缓存，未命中才真正跑模型。
+                vec, _ = query_cache(cfg).get_or_embed(
+                    _embed_model_key(cfg), text, self._compute
+                )
+                return vec
 
             def _get_query_embedding(self, query: str) -> list[float]:
                 return self._embed_one(query)
@@ -129,8 +162,15 @@ def _build_service_context(cfg: Settings):
             def __init__(self):
                 super().__init__(model_name=f"remote:{cfg.remote_embed.model}")
 
-            def _embed_one(self, text: str) -> list[float]:
+            def _compute(self, text: str) -> list[float]:
                 return _embed_remote([text], cfg, batch_size=1)[0]
+
+            def _embed_one(self, text: str) -> list[float]:
+                # 检索侧唯一入口：缓存命中时完全不发网络请求。
+                vec, _ = query_cache(cfg).get_or_embed(
+                    _embed_model_key(cfg), text, self._compute
+                )
+                return vec
 
             def _get_query_embedding(self, query: str) -> list[float]:
                 return self._embed_one(query)
@@ -639,39 +679,94 @@ class RagIndex:
         return self._keyword_retriever
 
     def search_detailed(self, query: str, top_k: int | None = None,
-                        threshold: float | None = None) -> SearchResult:
-        """混合检索：语义向量 + 内存 BM25 各召回 20 条，RRF 融合。
+                        threshold: float | None = None,
+                        weights: dict[str, float] | None = None,
+                        semantic_floor: float | None = None,
+                        min_score: float | None = None) -> SearchResult:
+        """混合检索：语义向量 + 内存 BM25 各召回 20 条，加权 RRF 融合。
 
-        threshold 在融合前作用于语义原始分；语义侧失败时退化为关键词单路，
-        用 degraded 标记，避免云端抖动让整个检索不可用。
+        两个下限各管一段，**不可混用**：
+        - semantic_floor：融合**前**，语义候选的余弦下限（0~1）。会削掉语义候选，
+          因此会改变双路权重结构——调高到召回最高分以上就等于静默退化成纯关键词；
+        - min_score：融合**后**，融合分下限（0~0.03 量级）。只砍输出条数，
+          不改变相对顺序，也不动融合结构。
+
+        threshold 是旧参数，等价于 semantic_floor，保留仅为兼容；新调用请用 semantic_floor。
+        语义侧异常失败时退化为关键词单路，用 degraded 标记，避免云端抖动让检索不可用。
+        route_counts 记录两路实际进入融合的候选条数，用来区分「是多少条参与融合」
+        与「最终返回几条」，避免把两个下限的效果混为一谈。
         """
         k = top_k or self.cfg.query.top_k
-        th = self.cfg.query.similarity_threshold if threshold is None else threshold
+        if threshold is not None:
+            if semantic_floor is not None:
+                raise ValueError("threshold 已弃用，不能与 semantic_floor 同时传")
+            print("[ragdocs] threshold 已弃用，按 semantic_floor 处理", file=sys.stderr)
+            semantic_floor = threshold
+        sf = (self.cfg.query.semantic_floor if semantic_floor is None
+              else semantic_floor)
+        ms = self.cfg.query.min_score if min_score is None else min_score
         index = self._ensure()
+        cache = query_cache(self.cfg)
+        hit_before = cache.stats()["hits"]
 
         runs: list[list[Candidate]] = []
+        semantic_run: list[Candidate] = []
         degraded = False
         try:
-            runs.append(SemanticRetriever(index, threshold=th).retrieve(query, 20))
+            semantic_run = SemanticRetriever(index, floor=sf).retrieve(query, 20)
+            runs.append(semantic_run)
         except Exception as exc:
             degraded = True
             print(f"[ragdocs] 语义召回失败，降级为关键词：{exc}", file=sys.stderr)
-        runs.append(self._keyword().retrieve(query, 20))
+        keyword_run = self._keyword().retrieve(query, 20)
+        runs.append(keyword_run)
 
+        w = dict(self.cfg.query.rrf_weights) if weights is None else weights
         docs = index.docstore.docs
+        fused_all = rrf_fuse(runs, k=self.cfg.query.rrf_k, weights=w)
+        kept, dropped = apply_min_score(fused_all, ms)
+
         hits: list[Hit] = []
-        for fused in rrf_fuse(runs, k=60)[:k]:
+        for fused in kept[:k]:
             node = docs.get(fused.chunk_id)
             if node is None:
                 continue
             hit = _node_to_hit(node, fused.score)
-            hits.append(replace(hit, sources=fused.sources, raw_scores=fused.raw_scores))
-        return SearchResult(hits=hits, degraded=degraded)
+            hits.append(replace(hit, sources=fused.sources,
+                                raw_scores=fused.raw_scores,
+                                raw_ranks=fused.ranks))
+
+        # 缓存来源用「查询前后命中数快照」判断；并发查询下是近似值，仅用于诊断。
+        if self.cfg.embedding.backend not in ("remote", "llamacpp") or not cache.enabled:
+            embed_cache = "disabled"
+        elif degraded:
+            embed_cache = "error"
+        elif cache.stats()["hits"] > hit_before:
+            embed_cache = "hit"
+        else:
+            embed_cache = "miss"
+
+        return SearchResult(
+            hits=hits,
+            degraded=degraded,
+            dropped=dropped,
+            route_counts={
+                "semantic": len(semantic_run),
+                "keyword": len(keyword_run),
+            },
+            embed_cache=embed_cache,
+        )
 
     def search(self, query: str, top_k: int | None = None,
-               threshold: float | None = None) -> list[Hit]:
+               threshold: float | None = None,
+               weights: dict[str, float] | None = None,
+               semantic_floor: float | None = None,
+               min_score: float | None = None) -> list[Hit]:
         """只取命中列表，兼容原有调用方。"""
-        return self.search_detailed(query, top_k=top_k, threshold=threshold).hits
+        return self.search_detailed(
+            query, top_k=top_k, threshold=threshold, weights=weights,
+            semantic_floor=semantic_floor, min_score=min_score,
+        ).hits
 
     def ask_detailed(self, question: str, top_k: int | None = None) -> tuple[str, list[Hit], bool]:
         """检索 + LLM 生成，返回 (回答, 引用片段, 是否降级)。"""
@@ -764,4 +859,6 @@ class RagIndex:
             "embed_backend": self.cfg.embedding.backend,
             "llm_model": self.cfg.ollama.llm_model,
             "privacy_exclude_enabled": self.cfg.privacy.exclude_enabled,
+            # 检索与 embedding 解耦后的可观测面：命中率越高，调参时越少重复出网。
+            "query_embed_cache": query_cache(self.cfg).stats(),
         }
