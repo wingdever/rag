@@ -132,3 +132,16 @@ privacy:
     - "**/密码*"
   # 命中时是「整文件跳过」还是「仅脱敏后索引」
   mode: "skip"   # skip | redact
+
+# ---- 文档集 ----
+# 每个文档集有独立的 docs_root（文档根目录）与 data_dir（索引落盘位置）；
+# embedding 模型、分块、查询、隐私等参数全库共用。
+# default 不写路径即沿用上面的 docs_root / data_dir，等于改造前的单库，
+# 已有索引不必迁移。新增文档集时加一项，重启 MCP server 后由 list_collections 可见。
+collections:
+  default:
+    description: "个人知识库 ~/Documents（默认文档集）"
+  kbtree:
+    description: "kb-tree 知识树：trees/ 下的知识与对象元数据"
+    docs_root: "/home/wing/Projects/kb-tree/trees"
+    data_dir: "/home/wing/Projects/rag/data/collections/kbtree"

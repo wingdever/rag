@@ -1,6 +1,6 @@
 # ragdocs
 
-把 `~/Documents` 的个人知识库做成 RAG 服务，并通过 MCP 暴露给 agent 调用。
+把 `~/Documents` 的个人知识库做成 RAG 服务，并通过 MCP 暴露给 agent 调用。本项目是 agent 生态的检索引擎成员，生态定位见 agent 仓库的 `docs/path/ecosystem.md`。
 
 - 框架：llamaIndex 0.14（`SimpleVectorStore` 本地持久化）
 - embedding：默认 **远程 embedding 服务**（OpenAI 兼容 /embeddings 协议，如讯飞 MaaS
@@ -42,10 +42,17 @@ cd ~/Projects/rag
 
 | 工具 | 作用 |
 |---|---|
+| `list_collections` | 列出可用文档集及各集的文档根、索引位置与说明 |
 | `search_docs` | 语义检索，返回原文片段 + 文件路径 + 分数（不调 LLM） |
 | `ask_docs` | 检索 + 本地 LLM 生成答案，附引用来源 |
 | `reindex_docs` | 增量重建索引（改完笔记后让 agent 自己刷新） |
 | `rag_stats` | 索引规模 / 模型 / 主题分布 / 隐私开关状态 |
+
+`search_docs` / `ask_docs` / `reindex_docs` / `rag_stats` 都接受 `collection` 参数，
+默认 `default`（即 `~/Documents` 的原单库）。可用集合在 `config/settings.yaml`
+的 `collections` 段声明，重启 MCP server 后由 `list_collections` 列出。每个集合有
+独立的 `docs_root` 与索引目录，embedding 模型、分块与查询参数全库共用；换
+embedding 模型仍需删对应 `data/` 全量重建。命令行脚本暂只操作 `default`。
 
 ## 配置
 

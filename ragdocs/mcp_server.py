@@ -13,11 +13,15 @@ MCPServer，并推荐用 `@server.tool()` 直接装饰普通函数——工具�
 ⚠️ stdio 传输的头号坑：stdout 是 JSON-RPC 专用通道，往 stdout 打任何
 调试信息都会破坏协议。所有日志必须走 stderr（见 _log）。
 
-暴露 4 个工具：
-    search_docs   纯检索，返回带出处的片段（省 LLM token，最常用）
-    ask_docs      检索 + 本地 LLM 生成答案，附引用来源
-    reindex_docs  增量重建索引
-    rag_stats     索引规模 / 模型 / 主题分布 / 隐私开关状态
+暴露 5 个工具：
+    list_collections  列出可用文档集及各自的文档根/索引位置
+    search_docs       纯检索，返回带出处的片段（省 LLM token，最常用）
+    ask_docs          检索 + 本地 LLM 生成答案，附引用来源
+    reindex_docs      增量重建索引
+    rag_stats         索引规模 / 模型 / 主题分布 / 隐私开关状态
+
+四个检索类工具都接受 collection 参数，默认 default；用 dataclasses.replace
+为不同文档集派生 Settings，只换 docs_root / data_dir，RagIndex 本体不改。
 """
 from __future__ import annotations
 
@@ -26,7 +30,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from .config import load_settings
+from .config import load_settings, resolve_collection
 from .core.index import RagIndex
 
 
@@ -47,15 +51,48 @@ def _hit_dict(h) -> dict[str, Any]:
 
 def create_server() -> MCPServer:
     cfg = load_settings()
-    rag = RagIndex(cfg)
+    # 每个文档集一份 RagIndex，懒加载：不同 collection 绑定不同 docs_root / data_dir。
+    # default 沿用顶层路径，等于改造前的单库，已有索引无需迁移。
+    indexes: dict[str, RagIndex] = {}
+
+    def rag_for(collection: str) -> RagIndex:
+        if collection not in indexes:
+            indexes[collection] = RagIndex(resolve_collection(cfg, collection))
+        return indexes[collection]
+
     server = MCPServer(
         "ragdocs",
-        instructions="个人知识库检索工具集，文档来自 ~/Documents 的 Markdown/代码笔记。",
+        instructions="多文档集检索工具集。默认 collection=default（~/Documents 笔记）；"
+                     "先调用 list_collections 查看可用集合，再传 collection 参数检索。",
     )
 
     @server.tool()
-    def search_docs(query: str, top_k: int = 5, threshold: float = 0.0) -> dict:
-        """在个人知识库中做语义检索，返回最相关原文片段及文件路径。
+    def list_collections() -> dict:
+        """列出可用文档集及其文档根目录、索引位置与说明。
+
+        检索前先调这个确认 collection 名；不传 collection 参数时一律用 default。
+        """
+        return {
+            "collections": [
+                {
+                    "name": name,
+                    "docs_root": str(
+                        col.docs_root if col.docs_root is not None else cfg.docs_root
+                    ),
+                    "data_dir": str(
+                        col.data_dir if col.data_dir is not None else cfg.data_dir
+                    ),
+                    "description": col.description,
+                }
+                for name, col in sorted(cfg.collections.items())
+            ],
+            "default": "default",
+        }
+
+    @server.tool()
+    def search_docs(query: str, top_k: int = 5, threshold: float = 0.0,
+                    collection: str = "default") -> dict:
+        """在指定文档集里做语义检索，返回最相关原文片段及文件路径。
 
         适合查找概念定义、笔记原文、某领域资料。只检索、不调用 LLM，
         速度快且不消耗生成额度。query 支持中文。
@@ -64,18 +101,24 @@ def create_server() -> MCPServer:
             query: 检索问题或关键词
             top_k: 返回片段数，默认 5
             threshold: 最低相似度 0~1，0 表示不过滤
+            collection: 文档集名，默认 default；不知道有哪些时先调 list_collections
         """
-        hits = rag.search(query, top_k=top_k, threshold=threshold)
+        hits = rag_for(collection).search(query, top_k=top_k, threshold=threshold)
         return {"count": len(hits), "hits": [_hit_dict(h) for h in hits]}
 
     @server.tool()
-    def ask_docs(question: str, top_k: int = 5) -> dict:
-        """基于个人知识库问答：先检索片段，再让本地 LLM 依据片段生成简体中文回答。
+    def ask_docs(question: str, top_k: int = 5, collection: str = "default") -> dict:
+        """基于指定文档集问答：先检索片段，再让本地 LLM 依据片段生成简体中文回答。
 
         需要综合多篇笔记时用这个；只要原文请用 search_docs。
         返回 answer 与 sources（引用文件路径列表），便于溯源。
+
+        Args:
+            question: 问题
+            top_k: 返回片段数，默认 5
+            collection: 文档集名，默认 default
         """
-        answer, hits = rag.ask(question, top_k=top_k)
+        answer, hits = rag_for(collection).ask(question, top_k=top_k)
         return {
             "answer": answer,
             "sources": [
@@ -86,18 +129,25 @@ def create_server() -> MCPServer:
         }
 
     @server.tool()
-    def reindex_docs() -> dict:
-        """增量重建向量索引，只处理新增/修改/删除的文件，未改动文件跳过。
+    def reindex_docs(collection: str = "default") -> dict:
+        """增量重建指定文档集的向量索引，只处理新增/修改/删除的文件，未改动文件跳过。
 
-        刚写入或修改过 ~/Documents 里的笔记后调用。返回本次构建统计。
+        刚写入或修改过文档后调用。返回本次构建统计。
+
+        Args:
+            collection: 文档集名，默认 default
         """
-        _log("开始增量重建索引…")
-        return rag.build().__dict__
+        _log(f"开始增量重建索引（collection={collection}）…")
+        return rag_for(collection).build().__dict__
 
     @server.tool()
-    def rag_stats() -> dict:
-        """查看索引状态：文件数、chunk 数、按主题分布、模型名、隐私开关。用于排障。"""
-        return rag.stats()
+    def rag_stats(collection: str = "default") -> dict:
+        """查看指定文档集的索引状态：文件数、chunk 数、按主题分布、模型名、隐私开关。
+
+        Args:
+            collection: 文档集名，默认 default
+        """
+        return rag_for(collection).stats()
 
     return server
 

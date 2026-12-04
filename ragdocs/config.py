@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +95,19 @@ class PrivacyCfg:
 
 
 @dataclass(frozen=True)
+class CollectionCfg:
+    """一个文档集：不同于顶层默认，只覆盖文档根目录与索引落盘位置。
+
+    docs_root / data_dir 为 None 时沿用顶层 Settings 的值，于是「default」
+    collection 天然等于改造前的单库行为，老索引路径不必迁移。
+    """
+    name: str
+    docs_root: Path | None = None
+    data_dir: Path | None = None
+    description: str = ""
+
+
+@dataclass(frozen=True)
 class Settings:
     docs_root: Path
     data_dir: Path
@@ -106,6 +119,7 @@ class Settings:
     ingest: IngestCfg
     query: QueryCfg
     privacy: PrivacyCfg
+    collections: dict[str, CollectionCfg] = field(default_factory=dict)
 
     # 派生路径
     @property
@@ -167,6 +181,23 @@ def load_settings(path: str | os.PathLike | None = None) -> Settings:
     le = _section(raw, "llamacpp_embed")
     re_ = _section(raw, "remote_embed")
 
+    collections: dict[str, CollectionCfg] = {}
+    raw_collections = raw.get("collections") or {}
+    if not isinstance(raw_collections, dict):
+        raise ValueError("配置项 collections 应为映射")
+    for name, entry in raw_collections.items():
+        entry = entry or {}
+        if not isinstance(entry, dict):
+            raise ValueError(f"collection {name} 应为映射")
+        collections[str(name)] = CollectionCfg(
+            name=str(name),
+            docs_root=Path(entry["docs_root"]).expanduser() if entry.get("docs_root") else None,
+            data_dir=Path(entry["data_dir"]).expanduser() if entry.get("data_dir") else None,
+            description=str(entry.get("description", "")).strip(),
+        )
+    # default 始终存在且默认沿用顶层路径，保证改造前的单库行为不变
+    collections.setdefault("default", CollectionCfg(name="default"))
+
     return Settings(
         docs_root=Path(raw["docs_root"]).expanduser(),
         data_dir=Path(raw["data_dir"]).expanduser(),
@@ -217,4 +248,24 @@ def load_settings(path: str | os.PathLike | None = None) -> Settings:
             exclude_path_patterns=tuple(p.get("exclude_path_patterns", [])),
             mode=str(p.get("mode", "skip")),
         ),
+        collections=collections,
     )
+
+
+def resolve_collection(base: Settings, name: str) -> Settings:
+    """按 collection 名派生 Settings，只覆盖 docs_root / data_dir。
+
+    未知名字直接报错，避免悄悄回落到默认库，导致「查到别的库还以为查对了」。
+    其余配置（embedding 模型、分块、隐私、top_k）全库共用，保证索引与查询
+    用的是同一套参数；要换 embedding 模型须删 data/ 全量重建，与单库时一致。
+    """
+    col = base.collections.get(name)
+    if col is None:
+        available = ", ".join(sorted(base.collections))
+        raise ValueError(f"未知 collection '{name}'；可用: {available}")
+    overrides: dict[str, Path] = {}
+    if col.docs_root is not None:
+        overrides["docs_root"] = col.docs_root
+    if col.data_dir is not None:
+        overrides["data_dir"] = col.data_dir
+    return replace(base, **overrides) if overrides else base
