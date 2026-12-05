@@ -15,12 +15,15 @@ class SemanticRetriever:
 
     source = "semantic"
 
-    def __init__(self, index: Any, floor: float = 0.0):
+    def __init__(self, index: Any, floor: float = 0.0, filters: Any = None):
         self._index = index
         self._floor = floor
+        self._filters = filters
 
     def retrieve(self, query: str, top_n: int) -> list[Candidate]:
-        retriever = self._index.as_retriever(similarity_top_k=top_n)
+        retriever = self._index.as_retriever(
+            similarity_top_k=top_n, filters=self._filters
+        )
         out: list[Candidate] = []
         for node_with_score in retriever.retrieve(query):
             raw = getattr(node_with_score, "score", None)

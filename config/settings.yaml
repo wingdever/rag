@@ -69,8 +69,6 @@ chunking:
   chunk_overlap: 64
   # 短于此字符数的文档整篇作为一个 chunk，不切分，避免语义断裂
   short_doc_threshold: 1200
-  # 每个 chunk 头部注入的元数据，提升「领域/来源」检索命中率
-  inject_fields: ["path", "title", "topic", "status"]
 
 # ---- 第一阶段索引范围：纯文本优先 ----
 ingest:
@@ -155,14 +153,17 @@ privacy:
   mode: "skip"   # skip | redact
 
 # ---- 文档集 ----
-# 每个文档集有独立的 docs_root（文档根目录）与 data_dir（索引落盘位置）；
+# 每个文档集有独立的 docs_root（文档根目录）、data_dir（索引落盘位置）与
+# unit_type（file=一个文件一个单元，dir=含同名 md 的目录一个单元）；
 # embedding 模型、分块、查询、隐私等参数全库共用。
 # default 不写路径即沿用上面的 docs_root / data_dir，等于改造前的单库，
 # 已有索引不必迁移。新增文档集时加一项，重启 MCP server 后由 list_collections 可见。
 collections:
   default:
     description: "个人知识库 ~/Documents（默认文档集）"
+    unit_type: file
   kbtree:
     description: "kb-tree 知识树：trees/ 下的知识与对象元数据"
     docs_root: "/home/wing/Projects/kb-tree/trees"
     data_dir: "/home/wing/Projects/rag/data/collections/kbtree"
+    unit_type: dir

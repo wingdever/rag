@@ -37,10 +37,14 @@ def main() -> int:
                    help="覆盖关键词路融合权重（对照实验用）")
     s.add_argument("--semantic-weight", type=float, default=None,
                    help="覆盖语义路融合权重（对照实验用）")
+    s.add_argument("--topic", default=None, help="按知识点过滤（等值匹配 topic）")
+    s.add_argument("--path", default=None, help="按路径过滤（子串匹配 path）")
 
     a = sub.add_parser("ask")
     a.add_argument("question")
     a.add_argument("-k", "--top-k", type=int, default=5)
+    a.add_argument("--topic", default=None, help="按知识点过滤（等值匹配 topic）")
+    a.add_argument("--path", default=None, help="按路径过滤（子串匹配 path）")
 
     sub.add_parser("stats")
 
@@ -62,6 +66,7 @@ def main() -> int:
         found = rag.search_detailed(
             args.query, top_k=args.top_k, threshold=args.threshold, weights=weights,
             semantic_floor=args.semantic_floor, min_score=args.min_score,
+            topic=args.topic, path=args.path,
         )
         hits = found.hits
         rc = found.route_counts
@@ -83,7 +88,8 @@ def main() -> int:
         return 0
 
     if args.cmd == "ask":
-        answer, hits = rag.ask(args.question, top_k=args.top_k)
+        answer, hits = rag.ask(args.question, top_k=args.top_k,
+                               topic=args.topic, path=args.path)
         print(answer)
         print("\n引用:")
         for h in hits:

@@ -71,7 +71,6 @@ class ChunkCfg:
     chunk_size: int
     chunk_overlap: int
     short_doc_threshold: int
-    inject_fields: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -162,15 +161,17 @@ class PrivacyCfg:
 
 @dataclass(frozen=True)
 class CollectionCfg:
-    """一个文档集：不同于顶层默认，只覆盖文档根目录与索引落盘位置。
+    """一个文档集：覆盖文档根目录、索引落盘位置与单元类型。
 
     docs_root / data_dir 为 None 时沿用顶层 Settings 的值，于是「default」
-    collection 天然等于改造前的单库行为，老索引路径不必迁移。
+    collection 天然等于改造前的单库行为，老索引路径不必迁移。unit_type
+    取 file（一个文件一个单元）或 dir（含同名 md 的目录一个单元）。
     """
     name: str
     docs_root: Path | None = None
     data_dir: Path | None = None
     description: str = ""
+    unit_type: str = "file"
 
 
 @dataclass(frozen=True)
@@ -186,6 +187,7 @@ class Settings:
     query: QueryCfg
     privacy: PrivacyCfg
     collections: dict[str, CollectionCfg] = field(default_factory=dict)
+    unit_type: str = "file"
 
     # 派生路径
     @property
@@ -255,11 +257,17 @@ def load_settings(path: str | os.PathLike | None = None) -> Settings:
         entry = entry or {}
         if not isinstance(entry, dict):
             raise ValueError(f"collection {name} 应为映射")
+        unit_type = str(entry.get("unit_type") or "file").strip().lower()
+        if unit_type not in ("file", "dir"):
+            raise ValueError(
+                f"collection {name} 的 unit_type 必须是 file 或 dir，收到 {unit_type!r}"
+            )
         collections[str(name)] = CollectionCfg(
             name=str(name),
             docs_root=Path(entry["docs_root"]).expanduser() if entry.get("docs_root") else None,
             data_dir=Path(entry["data_dir"]).expanduser() if entry.get("data_dir") else None,
             description=str(entry.get("description", "")).strip(),
+            unit_type=unit_type,
         )
     # default 始终存在且默认沿用顶层路径，保证改造前的单库行为不变
     collections.setdefault("default", CollectionCfg(name="default"))
@@ -297,7 +305,6 @@ def load_settings(path: str | os.PathLike | None = None) -> Settings:
             chunk_size=int(c.get("chunk_size", 512)),
             chunk_overlap=int(c.get("chunk_overlap", 64)),
             short_doc_threshold=int(c.get("short_doc_threshold", 1200)),
-            inject_fields=tuple(c.get("inject_fields", [])),
         ),
         ingest=IngestCfg(
             include_ext=frozenset(str(x).lower() for x in i.get("include_ext", [])),
@@ -325,11 +332,12 @@ def load_settings(path: str | os.PathLike | None = None) -> Settings:
             mode=str(p.get("mode", "skip")),
         ),
         collections=collections,
+        unit_type="file",
     )
 
 
 def resolve_collection(base: Settings, name: str) -> Settings:
-    """按 collection 名派生 Settings，只覆盖 docs_root / data_dir。
+    """按 collection 名派生 Settings，覆盖 docs_root / data_dir / unit_type。
 
     未知名字直接报错，避免悄悄回落到默认库，导致「查到别的库还以为查对了」。
     其余配置（embedding 模型、分块、隐私、top_k）全库共用，保证索引与查询
@@ -339,9 +347,11 @@ def resolve_collection(base: Settings, name: str) -> Settings:
     if col is None:
         available = ", ".join(sorted(base.collections))
         raise ValueError(f"未知 collection '{name}'；可用: {available}")
-    overrides: dict[str, Path] = {}
+    overrides: dict[str, Any] = {}
     if col.docs_root is not None:
         overrides["docs_root"] = col.docs_root
     if col.data_dir is not None:
         overrides["data_dir"] = col.data_dir
+    if col.unit_type != base.unit_type:
+        overrides["unit_type"] = col.unit_type
     return replace(base, **overrides) if overrides else base

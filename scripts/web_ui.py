@@ -99,6 +99,8 @@ pre { margin:0; white-space:pre-wrap; word-break:break-word;
       <div class="field"><label for="topk">top_k</label><input id="topk" type="number" min="1" max="50" value="5"></div>
       <div class="field"><label for="floor" title="融合前：语义候选余弦下限 0~1，会削语义候选并改变双路权重结构">语义下限</label><input id="floor" type="number" min="0" max="1" step="0.05" value="0"></div>
       <div class="field"><label for="minscore" title="融合后：融合分下限，只减少返回条数、不改排序（两路命中第1名约0.033）">融合下限</label><input id="minscore" type="number" min="0" step="0.002" value="0"></div>
+      <div class="field"><label for="topic" title="按知识点过滤：等值匹配 metadata.topic">topic</label><input id="topic" type="text" placeholder="如 Career"></div>
+      <div class="field grow"><label for="path" title="按路径过滤：子串匹配 metadata.path">path</label><input id="path" type="text" placeholder="如 career/agent-jobs"></div>
     </div>
     <textarea id="query" placeholder="输入查询词，例如：kb-tree 节点的 front matter 规范"></textarea>
     <div class="bar"><button id="go">检索</button><span class="status" id="status">Ctrl+Enter 也可提交</span></div>
@@ -149,7 +151,8 @@ async function run() {
     query: q, collection: $('collection').value, mode: $('mode').value,
     top_k: Number($('topk').value) || 5,
     semantic_floor: Number($('floor').value) || 0,
-    min_score: Number($('minscore').value) || 0
+    min_score: Number($('minscore').value) || 0,
+    topic: $('topic').value.trim(), path: $('path').value.trim()
   };
   $('go').disabled = true;
   $('status').textContent = '检索中…';
@@ -291,6 +294,8 @@ class Handler(BaseHTTPRequestHandler):
             min_score = float(data.get("min_score") or 0)
             if min_score < 0:
                 raise ValueError("融合下限需 >= 0")
+            topic = str(data.get("topic") or "").strip() or None
+            path = str(data.get("path") or "").strip() or None
 
             t0 = time.monotonic()
             dropped = 0
@@ -299,12 +304,15 @@ class Handler(BaseHTTPRequestHandler):
             with _QUERY_LOCK:
                 idx = get_index(str(data.get("collection") or "default"))
                 if mode == "ask":
-                    answer, hits, degraded = idx.ask_detailed(query, top_k=top_k)
+                    answer, hits, degraded = idx.ask_detailed(
+                        query, top_k=top_k, topic=topic, path=path
+                    )
                 else:
                     answer = None
                     found = idx.search_detailed(
                         query, top_k=top_k,
                         semantic_floor=semantic_floor, min_score=min_score,
+                        topic=topic, path=path,
                     )
                     hits, degraded = found.hits, found.degraded
                     dropped, route_counts = found.dropped, found.route_counts

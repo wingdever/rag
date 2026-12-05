@@ -98,7 +98,9 @@ def create_server() -> MCPServer:
                     collection: str = "default",
                     rrf_weights: dict[str, float] | None = None,
                     semantic_floor: float | None = None,
-                    min_score: float | None = None) -> dict:
+                    min_score: float | None = None,
+                    topic: str | None = None,
+                    path: str | None = None) -> dict:
         """在指定文档集里做混合检索，返回最相关原文片段及文件路径。
 
         语义向量与关键词 BM25 各召回一批，用加权 RRF 融合；只检索、不调用 LLM。
@@ -119,10 +121,13 @@ def create_server() -> MCPServer:
             rrf_weights: 可选覆盖配置的融合权重，如 {"semantic":1.0,"keyword":0.3}
             semantic_floor: 融合前语义余弦下限 0~1，缺省用配置
             min_score: 融合后融合分下限，缺省用配置（默认 0 = 不过滤）
+            topic: 可选，按知识点过滤（等值匹配 metadata.topic）
+            path: 可选，按路径过滤（子串匹配 metadata.path，如 "career/agent-jobs"）
         """
         found = rag_for(collection).search_detailed(
             query, top_k=top_k, threshold=threshold, weights=rrf_weights,
             semantic_floor=semantic_floor, min_score=min_score,
+            topic=topic, path=path,
         )
         return {
             "count": len(found.hits),
@@ -134,7 +139,8 @@ def create_server() -> MCPServer:
         }
 
     @server.tool()
-    def ask_docs(question: str, top_k: int = 5, collection: str = "default") -> dict:
+    def ask_docs(question: str, top_k: int = 5, collection: str = "default",
+                 topic: str | None = None, path: str | None = None) -> dict:
         """基于指定文档集问答：先检索片段，再让本地 LLM 依据片段生成简体中文回答。
 
         需要综合多篇笔记时用这个；只要原文请用 search_docs。
@@ -144,8 +150,12 @@ def create_server() -> MCPServer:
             question: 问题
             top_k: 返回片段数，默认 5
             collection: 文档集名，默认 default
+            topic: 可选，按知识点过滤（等值匹配 metadata.topic）
+            path: 可选，按路径过滤（子串匹配 metadata.path）
         """
-        answer, hits, degraded = rag_for(collection).ask_detailed(question, top_k=top_k)
+        answer, hits, degraded = rag_for(collection).ask_detailed(
+            question, top_k=top_k, topic=topic, path=path
+        )
         return {
             "answer": answer,
             "sources": [

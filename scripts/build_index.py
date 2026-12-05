@@ -16,8 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ragdocs.config import load_settings
 from ragdocs.core.index import RagIndex
-from ragdocs.loader.discovery import discover, DiscoveryResult
 from ragdocs.loader.delta import compute_delta
+from ragdocs.source import make_source
 
 
 def main() -> int:
@@ -30,29 +30,30 @@ def main() -> int:
     args = ap.parse_args()
 
     cfg = load_settings()
-    disc = discover(cfg)
+    source = make_source(cfg, cfg.unit_type)
+    disc = source.discover()
 
     # 小批量模式标志：过滤后不写 manifest（避免污染全量增量状态），
     # 且把 skipped 也裁到本批范围内，报告才干净。
     partial = bool(args.only or args.limit)
     if args.only:
         base = args.only.strip("/")
-        keep = [p for p in disc.files if str(p.relative_to(cfg.docs_root)).startswith(base + "/")]
-        dropped = len(disc.files) - len(keep)
-        disc = dataclasses.replace(disc, files=tuple(keep))
-        print(f"[--only {base}] 仅处理该子目录下 {len(keep)} 个文件（其余 {dropped} 个本次跳过）")
+        keep = [u for u in disc.units if str(u.path).startswith(base + "/")]
+        dropped = len(disc.units) - len(keep)
+        disc = dataclasses.replace(disc, units=tuple(keep))
+        print(f"[--only {base}] 仅处理该子目录下 {len(keep)} 个单元（其余 {dropped} 个本次跳过）")
     if args.limit:
-        kept = list(disc.files[: args.limit])
-        dropped = len(disc.files) - len(kept)
-        disc = dataclasses.replace(disc, files=tuple(kept))
-        print(f"[--limit {args.limit}] 仅处理前 {len(kept)} 个文件（其余 {dropped} 个本次跳过）")
+        kept = list(disc.units[: args.limit])
+        dropped = len(disc.units) - len(kept)
+        disc = dataclasses.replace(disc, units=tuple(kept))
+        print(f"[--limit {args.limit}] 仅处理前 {len(kept)} 个单元（其余 {dropped} 个本次跳过）")
     if partial:
         # skipped 报告里只保留「本批文件所在范围」的，但其实 skipped 是全局的；
         # 小批量时意义不大，置 0 避免误导。
         disc = dataclasses.replace(disc, skipped=())
-    delta, _ = compute_delta(cfg, disc.files)
+    delta, _ = compute_delta(cfg, tuple(u.abs_path for u in disc.units))
     print(f"文档根目录 : {cfg.docs_root}")
-    print(f"待索引文件 : {len(disc.files)}")
+    print(f"待索引单元 : {len(disc.units)}")
     print(f"新增 {len(delta.added_embeds)} / 修改 {len(delta.matched_embeds) + len(delta.moved_embeds)} / "
           f"删除 {len(delta.left_removed)} / 移动 {len(delta.moved_prims)} / "
           f"未变 {len(delta.matched_prims) + len(delta.moved_prims)}")

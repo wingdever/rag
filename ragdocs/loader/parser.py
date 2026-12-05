@@ -52,8 +52,7 @@ class Chunk:
     """一个待向量化的文本单元。"""
     doc_id: str               # 由相对路径哈希得到，稳定且与绝对路径解耦
     chunk_id: str             # doc_id + 序号
-    text: str                 # 注入过元数据的最终文本（拿去 embedding 的就是它）
-    raw_text: str             # 未注入元数据的原文（查询时展示给用户看）
+    text: str                 # 拿去 embedding 的正文文本
     meta: DocMeta
     ordinal: int
 
@@ -190,7 +189,6 @@ def parse_file(path: Path, cfg: Settings) -> list[Chunk]:
             doc_id=doc_id,
             chunk_id=f"{doc_id}:{i}",
             text=header + piece,
-            raw_text=piece,
             meta=meta,
             ordinal=i,
         ))

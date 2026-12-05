@@ -7,6 +7,7 @@ from collections import Counter
 from typing import Any
 
 from .base import Candidate
+from .filters import match_filters
 
 _RUN = re.compile(r"[\w\u4e00-\u9fff]+", re.UNICODE)
 _K1 = 1.5
@@ -27,16 +28,16 @@ class KeywordRetriever:
 
     source = "keyword"
 
-    def __init__(self, nodes: list[Any]):
-        self._nodes = list(nodes)
+    def __init__(self, nodes: list[Any], topic: str | None = None, path: str | None = None):
+        self._nodes = [
+            node for node in nodes
+            if match_filters(node.metadata or {}, topic, path)
+        ]
         self._postings: dict[str, list[tuple[int, int]]] = {}
         self._lengths: list[int] = []
         for idx, node in enumerate(self._nodes):
             md = node.metadata or {}
-            text = " ".join(
-                str(md.get(key) or "")
-                for key in ("raw_text", "path", "title", "topic")
-            )
+            text = " ".join([node.text, str(md.get("title") or "")])
             tf = Counter(_tokens(text))
             self._lengths.append(sum(tf.values()))
             for term, count in tf.items():

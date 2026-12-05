@@ -101,7 +101,7 @@
 
 ### R2　关键词路：分词修正 + 字段权重
 
-**动机**：`_RUN = re.compile(r"[\w\u4e00-\u9fff]+")` 把 `Python编程` 当成**一个 run**，产出 `n编`、`n编程` 这类跨语种垃圾词项，浪费词表并污染 IDF；同时 `__init__` 将 `raw_text + path + title + topic` 拼成一串算 tf 与 `_lengths`，导致 BM25 长度归一化失真、path 目录名产生虚假命中（我们的路径自带语义，如 `skills/`、`tools/`）。
+**动机**：`_RUN = re.compile(r"[\w\u4e00-\u9fff]+")` 把 `Python编程` 当成**一个 run**，产出 `n编`、`n编程` 这类跨语种垃圾词项，浪费词表并污染 IDF；同时 `__init__` 将 `正文 + path + title + topic` 拼成一串算 tf 与 `_lengths`，导致 BM25 长度归一化失真、path 目录名产生虚假命中（我们的路径自带语义，如 `skills/`、`tools/`）。
 
 **改动点**：
 

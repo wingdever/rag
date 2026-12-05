@@ -31,10 +31,13 @@ from pathlib import Path
 from typing import Any
 
 from ..config import Settings
-from ..loader.discovery import discover
 from ..loader.delta import commit_manifest, compute_delta, load_manifest, plan_apply
-from ..loader.parser import Chunk, build_meta, parse_file
+from ..loader.parser import Chunk, build_meta
+from ..source import make_source
+from ..source.base import SourceDiscovery
+from ..source.chunking import topic_for_path
 from ..retrieval.base import Candidate
+from ..retrieval.filters import build_metadata_filters
 from ..retrieval.keyword import KeywordRetriever
 from ..retrieval.query_cache import query_cache
 from ..retrieval.rrf import apply_min_score, rrf_fuse
@@ -221,13 +224,11 @@ def _chunk_to_node(chunk: Chunk):
             "updated": chunk.meta.updated,
             "ext": chunk.meta.ext,
             "ordinal": chunk.ordinal,
-            "raw_text": chunk.raw_text,  # 冗余存一份，查询时直接展示，不必回读文件
             "ino": chunk.meta.ino,        # 内部 inode 号，不进 embedding/LLM 文本
         },
         # 让 LLM 生成时只看「干净」的正文，不重复看头部元数据
-        excluded_embed_metadata_keys=["raw_text", "ordinal", "doc_id", "ext", "updated", "status",
-                                      "ino"],
-        excluded_llm_metadata_keys=["raw_text", "ordinal", "doc_id", "ext", "ino"],
+        excluded_embed_metadata_keys=["ordinal", "doc_id", "ext", "updated", "status", "ino"],
+        excluded_llm_metadata_keys=["ordinal", "doc_id", "ext", "ino"],
     )
 
 
@@ -240,7 +241,7 @@ def _node_to_hit(node, score: float | None) -> Hit:
         title=str(md.get("title", "")),
         topic=str(md.get("topic", "")),
         score=score,
-        text=str(md.get("raw_text") or node.text),
+        text=str(node.text),
     )
 
 
@@ -473,12 +474,12 @@ class RagIndex:
     def __init__(self, cfg: Settings):
         self.cfg = cfg
         self._index = None
-        self._keyword_retriever: KeywordRetriever | None = None
+        self._keyword_cache: dict[tuple[str, str], KeywordRetriever] = {}
 
     # ---------- 构建 ----------
 
     def build(self, write_manifest: bool = True,
-              disc: "DiscoveryResult | None" = None) -> IngestStats:
+              disc: "SourceDiscovery | None" = None) -> IngestStats:
         """增量构建。返回统计信息。流程对应 docs/dev/delta.md §3：
 
         1-3. compute_delta 已完成取两表/取增删/取移动（见 delta.compute_delta）
@@ -495,18 +496,20 @@ class RagIndex:
         from llama_index.core import StorageContext, VectorStoreIndex
         from llama_index.core.vector_stores import SimpleVectorStore
 
-        disc = discover(self.cfg) if disc is None else disc
-        delta, stamps = compute_delta(self.cfg, disc.files)
+        source = make_source(self.cfg, self.cfg.unit_type)
+        disc = source.discover() if disc is None else disc
+        delta, stamps = compute_delta(self.cfg, tuple(u.abs_path for u in disc.units))
         # 把 Delta 翻译成索引操作计划（无 llama-index 依赖），由本函数执行
         plan = plan_apply(delta, self.cfg.docs_root)
 
+        unit_by_rel = {str(u.path): u for u in disc.units}
         to_process = [op.new_path for op in plan.embed]
         new_nodes = []
         chunk_counts: dict[str, int] = {}
         for p in to_process:
-            chunks = parse_file(p, self.cfg)
-            rel = str(p.relative_to(self.cfg.docs_root))
-            chunk_counts[rel] = len(chunks)
+            unit = unit_by_rel[str(p.relative_to(self.cfg.docs_root))]
+            chunks = source.parse(unit)
+            chunk_counts[str(unit.path)] = len(chunks)
             new_nodes.extend(_chunk_to_node(c) for c in chunks)
 
         _build_service_context(self.cfg)   # 注入 embed_model（供 query 侧 embed query）
@@ -549,14 +552,14 @@ class RagIndex:
         self._persist()
         if write_manifest:
             commit_manifest(self.cfg, stamps, chunk_counts)
-        self._keyword_retriever = None
+        self._keyword_cache.clear()
 
         total_chunks = sum(
             int(rec.get("chunks", 0))
             for rec in load_manifest(self.cfg)["files"].values()
         )
         return IngestStats(
-            total_files=len(disc.files),
+            total_files=len(disc.units),
             added=len(delta.added_embeds),
             changed=len(delta.matched_embeds) + len(delta.moved_embeds),
             removed=len(delta.removed),
@@ -611,6 +614,7 @@ class RagIndex:
             except (OSError, UnicodeDecodeError):
                 text = ""
             new_meta = build_meta(new_path, self.cfg, text)
+            new_topic = topic_for_path(new_path, self.cfg)
 
             updated = []
             for node_id, node in docstore.docs.items():
@@ -618,7 +622,7 @@ class RagIndex:
                     continue
                 md = node.metadata
                 md["path"] = new_rel
-                md["topic"] = new_meta.topic
+                md["topic"] = new_topic
                 md["title"] = new_meta.title
                 # mv 可能跨文件系统，inode 号会变；用新路径的当前值刷新
                 md["ino"] = new_meta.ino
@@ -630,7 +634,7 @@ class RagIndex:
                 m = metadata_dict.get(node_id)
                 if m is not None:
                     m["path"] = new_rel
-                    m["topic"] = new_meta.topic
+                    m["topic"] = new_topic
                     m["title"] = new_meta.title
                     m["ino"] = new_meta.ino
 
@@ -640,8 +644,9 @@ class RagIndex:
     def _persist(self) -> None:
         self.cfg.index_dir.mkdir(parents=True, exist_ok=True)
         self._index.storage_context.persist(persist_dir=str(self.cfg.index_dir))
-        # 顺手把跳过清单写一份，方便你审计「哪些文件没进索引」
-        disc = discover(self.cfg)
+        # 顺手把跳过清单写一份，方便你审计「哪些单元没进索引」
+        source = make_source(self.cfg, self.cfg.unit_type)
+        disc = source.discover()
         lines = [f"{s.reason}\t{s.path}" for s in disc.skipped]
         self.cfg.skipped_path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -662,7 +667,7 @@ class RagIndex:
             vector_store=SimpleVectorStore.from_persist_dir(str(self.cfg.index_dir)),
         )
         self._index = load_index_from_storage(ctx)
-        self._keyword_retriever = None
+        self._keyword_cache.clear()
         return self
 
     def _ensure(self):
@@ -672,17 +677,22 @@ class RagIndex:
 
     # ---------- 检索 ----------
 
-    def _keyword(self) -> KeywordRetriever:
-        if self._keyword_retriever is None:
+    def _keyword(self, topic: str | None = None, path: str | None = None) -> KeywordRetriever:
+        key = ((topic or "").strip(), (path or "").strip())
+        retriever = self._keyword_cache.get(key)
+        if retriever is None:
             nodes = list(self._ensure().docstore.docs.values())
-            self._keyword_retriever = KeywordRetriever(nodes)
-        return self._keyword_retriever
+            retriever = KeywordRetriever(nodes, topic, path)
+            self._keyword_cache[key] = retriever
+        return retriever
 
     def search_detailed(self, query: str, top_k: int | None = None,
                         threshold: float | None = None,
                         weights: dict[str, float] | None = None,
                         semantic_floor: float | None = None,
-                        min_score: float | None = None) -> SearchResult:
+                        min_score: float | None = None,
+                        topic: str | None = None,
+                        path: str | None = None) -> SearchResult:
         """混合检索：语义向量 + 内存 BM25 各召回 20 条，加权 RRF 融合。
 
         两个下限各管一段，**不可混用**：
@@ -705,6 +715,7 @@ class RagIndex:
         sf = (self.cfg.query.semantic_floor if semantic_floor is None
               else semantic_floor)
         ms = self.cfg.query.min_score if min_score is None else min_score
+        filters = build_metadata_filters(topic, path)
         index = self._ensure()
         cache = query_cache(self.cfg)
         hit_before = cache.stats()["hits"]
@@ -713,12 +724,12 @@ class RagIndex:
         semantic_run: list[Candidate] = []
         degraded = False
         try:
-            semantic_run = SemanticRetriever(index, floor=sf).retrieve(query, 20)
+            semantic_run = SemanticRetriever(index, floor=sf, filters=filters).retrieve(query, 20)
             runs.append(semantic_run)
         except Exception as exc:
             degraded = True
             print(f"[ragdocs] 语义召回失败，降级为关键词：{exc}", file=sys.stderr)
-        keyword_run = self._keyword().retrieve(query, 20)
+        keyword_run = self._keyword(topic, path).retrieve(query, 20)
         runs.append(keyword_run)
 
         w = dict(self.cfg.query.rrf_weights) if weights is None else weights
@@ -761,16 +772,21 @@ class RagIndex:
                threshold: float | None = None,
                weights: dict[str, float] | None = None,
                semantic_floor: float | None = None,
-               min_score: float | None = None) -> list[Hit]:
+               min_score: float | None = None,
+               topic: str | None = None,
+               path: str | None = None) -> list[Hit]:
         """只取命中列表，兼容原有调用方。"""
         return self.search_detailed(
             query, top_k=top_k, threshold=threshold, weights=weights,
             semantic_floor=semantic_floor, min_score=min_score,
+            topic=topic, path=path,
         ).hits
 
-    def ask_detailed(self, question: str, top_k: int | None = None) -> tuple[str, list[Hit], bool]:
+    def ask_detailed(self, question: str, top_k: int | None = None,
+                     topic: str | None = None,
+                     path: str | None = None) -> tuple[str, list[Hit], bool]:
         """检索 + LLM 生成，返回 (回答, 引用片段, 是否降级)。"""
-        found = self.search_detailed(question, top_k=top_k)
+        found = self.search_detailed(question, top_k=top_k, topic=topic, path=path)
         hits = found.hits
         if not hits:
             return "知识库中未找到相关内容。", [], found.degraded
@@ -800,9 +816,11 @@ class RagIndex:
         resp = llm.complete(prompt)
         return str(resp).strip(), hits, found.degraded
 
-    def ask(self, question: str, top_k: int | None = None) -> tuple[str, list[Hit]]:
+    def ask(self, question: str, top_k: int | None = None,
+            topic: str | None = None,
+            path: str | None = None) -> tuple[str, list[Hit]]:
         """兼容原有 (回答, 引用片段) 返回值。"""
-        answer, hits, _ = self.ask_detailed(question, top_k=top_k)
+        answer, hits, _ = self.ask_detailed(question, top_k=top_k, topic=topic, path=path)
         return answer, hits
 
     def _build_llm(self):
@@ -839,9 +857,10 @@ class RagIndex:
         manifest = load_manifest(self.cfg)
         files = manifest["files"]
         by_topic: dict[str, int] = {}
-        for rel in files:
-            topic = rel.split("/", 1)[0] if "/" in rel else "(root)"
-            by_topic[topic] = by_topic.get(topic, 0) + 1
+        if self.cfg.index_dir.exists():
+            for node in self._ensure().docstore.docs.values():
+                topic = str((node.metadata or {}).get("topic") or "(root)")
+                by_topic[topic] = by_topic.get(topic, 0) + 1
         return {
             "docs_root": str(self.cfg.docs_root),
             "index_dir": str(self.cfg.index_dir),
